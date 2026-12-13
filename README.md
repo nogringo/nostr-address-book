@@ -65,6 +65,14 @@ cached contact events with no decrypted entry yet are NIP-44 decrypted, stored,
 and the computed stores are rebuilt. `reconcile()` runs that pass on demand,
 for events that reached the cache through another path.
 
+An event that fails to decrypt or parse is recorded, and the pass moves on to
+the next. A vCard that does not parse or names another uid is never tried
+again, nor is an event a key held in-process failed to decrypt. An interactive
+signer (NIP-46, NIP-55, NIP-07) gets three tries per event, since each one can
+cost the user an approval prompt; a cancelled request ends the pass without
+counting as one. Once the account logs in with its key, what an interactive
+signer gave up on is tried once more.
+
 ```dart
 final handle = book.sync();
 syncEngine.watchStatus(handle).listen((status) => print(status.phase));
@@ -108,9 +116,10 @@ await book.clearLocalAccountData(pubkey: myPubkey);
 await book.clearAllLocalData();
 ```
 
-`clearLocalAccountData` clears, for that account only: raw decrypted entries,
-its kind `38522` and address-book NIP-09 events in the NDK cache, and the sync
-coverage of its filters, on every relay they were synced from.
+`clearLocalAccountData` clears, for that account only: raw decrypted entries
+and recorded failures, its kind `38522` and address-book NIP-09 events in the
+NDK cache, and the sync coverage of its filters, on every relay they were
+synced from.
 `clearAllLocalData` does the same for every account. Coverage of requests other
 packages declared on the same engine is never touched, and neither is the
 caller-owned broadcast queue: clear it yourself through its own
@@ -136,6 +145,8 @@ The package keeps raw and computed data separate:
 
 - NDK cache: encrypted Nostr events.
 - `address_book_decrypted_events`: `eventId -> {pubkey, vcard}`.
+- `address_book_failed_events`: `eventId -> {pubkey, permanent, attempts}`, the
+  events that failed to decrypt or parse.
 - `address_book_contacts`, `address_book_contact_index`, and
   `address_book_uid_events`: computed stores keyed by `pubkey:uid` that can be
   dropped and rebuilt.

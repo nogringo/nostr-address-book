@@ -305,6 +305,165 @@ void main() {
       expect((await book.reconcile()).decryptedEvents, 0);
     });
 
+    test('a remote signer that keeps failing is given up on, across '
+        'restarts', () async {
+      final remote = _RemoteSigner()..refuses = true;
+      ndk.accounts.loginExternalSigner(signer: remote);
+      final card = await _encryptedContactEvent(
+        signer: remote,
+        uid: 'urn:uuid:refused',
+        name: 'Refused',
+        createdAt: 100,
+      );
+      await ndk.config.cache.saveEvent(card.event);
+
+      expect((await book.reconcile()).skippedEvents, 1);
+      for (var pass = 0; pass < 3; pass++) {
+        await book.reconcile();
+      }
+      expect(remote.decryptions, 3);
+
+      final restarted = NostrAddressBook(
+        ndk: ndk,
+        database: db,
+        broadcastQueue: queue,
+        syncEngine: engine,
+      );
+      await restarted.reconcile();
+      expect(remote.decryptions, 3);
+    });
+
+    test('logging in with the key retries what a remote signer gave up '
+        'on', () async {
+      final remote = _RemoteSigner()..refuses = true;
+      ndk.accounts.loginExternalSigner(signer: remote);
+      const uid = 'urn:uuid:given-up';
+      final card = await _encryptedContactEvent(
+        signer: remote,
+        uid: uid,
+        name: 'Given Up',
+        createdAt: 100,
+      );
+      await ndk.config.cache.saveEvent(card.event);
+      for (var pass = 0; pass < 3; pass++) {
+        await book.reconcile();
+      }
+      expect(await book.get(uid), isNull);
+
+      ndk.accounts.logout();
+      ndk.accounts.loginPrivateKey(
+        pubkey: remote.publicKey,
+        privkey: remote.privateKey!,
+      );
+
+      expect((await book.reconcile()).decryptedEvents, 1);
+      expect((await book.get(uid))!.index.formattedName, 'Given Up');
+    });
+
+    test('a vCard naming another uid is never asked again', () async {
+      final remote = _RemoteSigner();
+      ndk.accounts.loginExternalSigner(signer: remote);
+      final card = await _encryptedContactEvent(
+        signer: remote,
+        uid: 'urn:uuid:inside',
+        name: 'Mismatched',
+        createdAt: 100,
+      );
+      await ndk.config.cache.saveEvent(
+        Nip01Event(
+          pubKey: remote.getPublicKey(),
+          kind: NostrAddressBook.contactKind,
+          tags: [
+            ['d', 'urn:uuid:outside'],
+          ],
+          content: card.event.content,
+          createdAt: 100,
+        ),
+      );
+
+      expect((await book.reconcile()).skippedEvents, 1);
+      expect((await book.reconcile()).skippedEvents, 0);
+      expect(remote.decryptions, 1);
+    });
+
+    test('a contact that fails leaves the others readable', () async {
+      final unreadable = Nip01Event(
+        pubKey: signer.getPublicKey(),
+        kind: NostrAddressBook.contactKind,
+        tags: [
+          ['d', 'urn:uuid:unreadable'],
+        ],
+        content: 'not a NIP-44 payload',
+        createdAt: 100,
+      );
+      final card = await _encryptedContactEvent(
+        signer: signer,
+        uid: 'urn:uuid:readable',
+        name: 'Readable',
+        createdAt: 100,
+      );
+      await ndk.config.cache.saveEvent(unreadable);
+      await ndk.config.cache.saveEvent(card.event);
+
+      final result = await book.reconcile();
+
+      expect(result.decryptedEvents, 1);
+      expect(result.skippedEvents, 1);
+      expect(
+        (await book.get('urn:uuid:readable'))!.index.formattedName,
+        'Readable',
+      );
+    });
+
+    test('a content our own key cannot open is never retried', () async {
+      final (privateKey, publicKey) = const Bip340EventSignerFactory()
+          .generateKeyPair();
+      ndk.accounts.loginPrivateKey(pubkey: publicKey, privkey: privateKey);
+      final unreadable = Nip01Event(
+        pubKey: publicKey,
+        kind: NostrAddressBook.contactKind,
+        tags: [
+          ['d', 'urn:uuid:unreadable'],
+        ],
+        content: 'not a NIP-44 payload',
+        createdAt: 100,
+      );
+      await ndk.config.cache.saveEvent(unreadable);
+
+      expect((await book.reconcile()).skippedEvents, 1);
+      expect((await book.reconcile()).skippedEvents, 0);
+      expect(
+        await stringMapStoreFactory
+            .store('address_book_failed_events')
+            .record(unreadable.id)
+            .get(db),
+        {'pubkey': publicKey, 'permanent': true, 'attempts': 1},
+      );
+    });
+
+    test('a cancelled request is asked again on the next pass', () async {
+      final remote = _RemoteSigner()..cancels = true;
+      ndk.accounts.loginExternalSigner(signer: remote);
+      const uid = 'urn:uuid:cancelled';
+      final card = await _encryptedContactEvent(
+        signer: remote,
+        uid: uid,
+        name: 'Cancelled',
+        createdAt: 100,
+      );
+      await ndk.config.cache.saveEvent(card.event);
+
+      await expectLater(
+        book.reconcile(),
+        throwsA(isA<SignerRequestCancelledException>()),
+      );
+
+      remote.cancels = false;
+      expect((await book.reconcile()).decryptedEvents, 1);
+      expect(remote.decryptions, 2);
+      expect((await book.get(uid))!.index.formattedName, 'Cancelled');
+    });
+
     test('same uid across accounts stays separate, deletions stay per '
         'account', () async {
       const uid = 'urn:uuid:shared';
@@ -438,6 +597,34 @@ void main() {
       } finally {
         await relay.stopServer();
       }
+    });
+
+    test('clearLocalAccountData forgets the failures of that account '
+        'only', () async {
+      final signerB = _newSigner();
+      Nip01Event unreadableOf(String pubkey) => Nip01Event(
+        pubKey: pubkey,
+        kind: NostrAddressBook.contactKind,
+        tags: [
+          ['d', 'urn:uuid:unreadable'],
+        ],
+        content: 'not a NIP-44 payload',
+        createdAt: 100,
+      );
+      final eventA = unreadableOf(signer.getPublicKey());
+      final eventB = unreadableOf(signerB.getPublicKey());
+      await ndk.config.cache.saveEvents([eventA, eventB]);
+      expect((await book.reconcile()).skippedEvents, 1);
+      ndk.accounts.loginExternalSigner(signer: signerB);
+      expect((await book.reconcile()).skippedEvents, 1);
+
+      await book.clearLocalAccountData(pubkey: signer.getPublicKey());
+
+      final failures = stringMapStoreFactory.store(
+        'address_book_failed_events',
+      );
+      expect(await failures.record(eventA.id).get(db), isNull);
+      expect(await failures.record(eventB.id).get(db), isNotNull);
     });
 
     test('clearAllLocalData wipes stores and cache, not the queue', () async {
@@ -686,6 +873,36 @@ Future<void> _seedRaw(Database db, _EncryptedContact contact, String pubkey) {
       .store('address_book_decrypted_events')
       .record(contact.event.id)
       .put(db, {'pubkey': pubkey, 'vcard': contact.decrypted});
+}
+
+/// A signer standing for a remote one: interactive, it counts its decryptions,
+/// and refuses or cancels them on demand.
+class _RemoteSigner extends Bip340EventSigner {
+  _RemoteSigner._((String, String) keys)
+    : super(privateKey: keys.$1, publicKey: keys.$2);
+
+  _RemoteSigner() : this._(const Bip340EventSignerFactory().generateKeyPair());
+
+  int decryptions = 0;
+  bool refuses = false;
+  bool cancels = false;
+
+  @override
+  bool get requiresInteractiveSigning => true;
+
+  @override
+  Future<String?> decryptNip44({
+    required String ciphertext,
+    required String senderPubKey,
+  }) {
+    decryptions++;
+    if (cancels) throw SignerRequestCancelledException('cancelled');
+    if (refuses) throw Exception('refused');
+    return super.decryptNip44(
+      ciphertext: ciphertext,
+      senderPubKey: senderPubKey,
+    );
+  }
 }
 
 Bip340EventSigner _newSigner() {

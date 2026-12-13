@@ -48,9 +48,9 @@ class NostrAddressBook {
 
   late final AddressBookSync _sync;
 
-  /// Cached contact events that failed to decrypt or parse, so a landed page
-  /// does not retry them. In memory only: a restart tries again.
-  final Set<String> _unusableEvents = {};
+  /// Tries an interactive signer gets on a contact event before it is given up
+  /// on.
+  static const _maxSignerAttempts = 3;
 
   /// Creates an address book backed by [ndk] and [database].
   ///
@@ -420,7 +420,8 @@ class NostrAddressBook {
   ///
   /// This removes, for [pubkey] only:
   ///
-  /// - raw decrypted vCard entries authored by that account;
+  /// - raw decrypted vCard entries authored by that account, and the failures
+  ///   to read its events;
   /// - kind [contactKind] events authored by that account in the NDK cache;
   /// - NIP-09 deletion events authored by that account targeting
   ///   [contactKind];
@@ -473,7 +474,7 @@ class NostrAddressBook {
     );
 
     await _forgetSync(pubkey);
-    _unusableEvents.clear();
+    await _store.deleteFailedEvents(pubkey: pubkey);
 
     await rebuildComputedStores();
   }
@@ -519,7 +520,6 @@ class NostrAddressBook {
       await _forgetSync(pubkey);
     }
     stopAllSync();
-    _unusableEvents.clear();
 
     await _store.clearAll();
   }
@@ -530,29 +530,50 @@ class NostrAddressBook {
       pubKeys: [account.pubkey],
     );
     final known = await _store.loadAllDecryptedEvents();
+    final failed = await _store.loadAllFailedEvents();
+    // A key held in-process fails the same way forever. An interactive signer
+    // cannot tell a refusal from an impossible decryption, and every try can
+    // cost the user an approval prompt.
+    final holdsKey = !account.signer.requiresInteractiveSigning;
 
     var decrypted = 0;
     var skipped = 0;
+    Future<void> fail(Nip01Event event, {required bool permanent}) async {
+      await _store.recordFailure(
+        event.id,
+        pubkey: account.pubkey,
+        permanent: permanent,
+      );
+      skipped++;
+    }
+
     for (final event in cached) {
-      if (known.containsKey(event.id) || _unusableEvents.contains(event.id)) {
+      if (known.containsKey(event.id) ||
+          !_worthTrying(failed[event.id], holdsKey: holdsKey)) {
         continue;
       }
       // An empty version is the tombstone left by [delete], not a payload.
       if (event.content.isEmpty) continue;
-      final text = await account.signer.decryptNip44(
-        ciphertext: event.content,
-        senderPubKey: event.pubKey,
-      );
+      String? text;
+      try {
+        text = await account.signer.decryptNip44(
+          ciphertext: event.content,
+          senderPubKey: event.pubKey,
+        );
+      } on SignerRequestCancelledException {
+        // The user stopped the pass, and the events left would each ask again.
+        // What it read so far still lands.
+        await rebuildComputedStores();
+        rethrow;
+      } on Exception catch (_) {}
       if (text == null) {
-        _unusableEvents.add(event.id);
-        skipped++;
+        await fail(event, permanent: holdsKey);
         continue;
       }
       try {
         final canonical = VCardTools.parseExisting(text);
         if (canonical.uid != event.getDtag()) {
-          _unusableEvents.add(event.id);
-          skipped++;
+          await fail(event, permanent: true);
           continue;
         }
         await _store.saveDecryptedEvent(
@@ -562,8 +583,7 @@ class NostrAddressBook {
         );
         decrypted++;
       } on NostrAddressBookException {
-        _unusableEvents.add(event.id);
-        skipped++;
+        await fail(event, permanent: true);
       }
     }
 
@@ -574,6 +594,15 @@ class NostrAddressBook {
       computedContacts: computed,
     );
   }
+
+  /// A key held in-process retries once what an interactive signer gave up on.
+  static bool _worthTrying(
+    FailedEventEntry? failure, {
+    required bool holdsKey,
+  }) =>
+      failure == null ||
+      (!failure.permanent &&
+          (holdsKey || failure.attempts < _maxSignerAttempts));
 
   /// Forgets the coverage of [pubkey]'s filters, on every relay they were
   /// synced from, and releases its request.

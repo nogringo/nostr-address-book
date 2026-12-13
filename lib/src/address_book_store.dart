@@ -10,24 +10,43 @@ class DecryptedEventEntry {
   const DecryptedEventEntry({required this.pubkey, required this.vCardText});
 }
 
+class FailedEventEntry {
+  /// Account that tried to read the event.
+  final String pubkey;
+
+  /// Whether the event can never be read: its content is not a matching
+  /// vCard, or a key the account holds failed on it.
+  final bool permanent;
+  final int attempts;
+
+  const FailedEventEntry({
+    required this.pubkey,
+    required this.permanent,
+    required this.attempts,
+  });
+}
+
 class AddressBookStore {
   static const decryptedEventsName = 'address_book_decrypted_events';
   static const contactsName = 'address_book_contacts';
   static const contactIndexName = 'address_book_contact_index';
   static const uidEventsName = 'address_book_uid_events';
+  static const failedEventsName = 'address_book_failed_events';
 
   final Database _database;
   final StoreRef<String, Object> _decryptedEvents;
   final StoreRef<String, Map<String, Object?>> _contacts;
   final StoreRef<String, Map<String, Object?>> _contactIndex;
   final StoreRef<String, Map<String, Object?>> _uidEvents;
+  final StoreRef<String, Map<String, Object?>> _failedEvents;
 
   AddressBookStore(Database database)
     : _database = database,
       _decryptedEvents = StoreRef<String, Object>(decryptedEventsName),
       _contacts = stringMapStoreFactory.store(contactsName),
       _contactIndex = stringMapStoreFactory.store(contactIndexName),
-      _uidEvents = stringMapStoreFactory.store(uidEventsName);
+      _uidEvents = stringMapStoreFactory.store(uidEventsName),
+      _failedEvents = stringMapStoreFactory.store(failedEventsName);
 
   /// Computed-store record key; the 64-char hex pubkey prefix keeps uids of
   /// different accounts from colliding.
@@ -74,6 +93,42 @@ class AddressBookStore {
     return _decryptedEvents.records(ids).delete(_database);
   }
 
+  Future<Map<String, FailedEventEntry>> loadAllFailedEvents() async {
+    final records = await _failedEvents.find(_database);
+    return {
+      for (final record in records)
+        record.key: FailedEventEntry(
+          pubkey: record.value['pubkey'] as String,
+          permanent: record.value['permanent'] as bool,
+          attempts: record.value['attempts'] as int,
+        ),
+    };
+  }
+
+  /// Records that [pubkey] failed to read [eventId], and counts it.
+  Future<void> recordFailure(
+    String eventId, {
+    required String pubkey,
+    required bool permanent,
+  }) {
+    return _database.transaction((txn) async {
+      final record = _failedEvents.record(eventId);
+      final attempts = (await record.get(txn))?['attempts'] as int? ?? 0;
+      await record.put(txn, {
+        'pubkey': pubkey,
+        'permanent': permanent,
+        'attempts': attempts + 1,
+      });
+    });
+  }
+
+  Future<void> deleteFailedEvents({required String pubkey}) {
+    return _failedEvents.delete(
+      _database,
+      finder: Finder(filter: Filter.equals('pubkey', pubkey)),
+    );
+  }
+
   Future<void> clearComputed() {
     return _database.transaction((txn) async {
       await _contacts.delete(txn);
@@ -85,6 +140,7 @@ class AddressBookStore {
   Future<void> clearAll() {
     return _database.transaction((txn) async {
       await _decryptedEvents.delete(txn);
+      await _failedEvents.delete(txn);
       await _contacts.delete(txn);
       await _contactIndex.delete(txn);
       await _uidEvents.delete(txn);
