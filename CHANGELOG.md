@@ -1,5 +1,6 @@
-## 0.7.1
+## 0.8.0
 
+- Breaking: require `sync_engine_shim_for_ndk: ^0.10.0` and `broadcast_queue_shim_for_ndk: ^0.9.0`, which take `url_set_for_ndk` 0.3.0. Its `UrlListKind` gains `blossomInbox`: an exhaustive `switch` over it needs the new case.
 - A contact event that fails to decrypt or parse is recorded in the new `address_book_failed_events` store instead of in memory, so a restart no longer asks the signer again. An interactive signer (NIP-46, NIP-55, NIP-07) gets three tries per event, since each one can cost the user an approval prompt; a key held in-process or an unusable vCard gets one. Once the account logs in with its key, what an interactive signer gave up on is tried once more.
 - A decryption that throws an exception no longer ends the reconciliation pass, so the other contacts are still read. A cancelled signer request still ends it, without counting as a try, once the contacts read so far are computed.
 - `clearLocalAccountData` and `clearAllLocalData` also forget those failures.
